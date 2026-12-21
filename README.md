@@ -1,14 +1,12 @@
 # Gestion des Congés – API SIRH
 
-Projet pédagogique DevOps réalisé en équipe de deux. L'objectif est de mettre en place le cycle de livraison d'une API Python : versionnement du code, intégration continue, construction d'une image Docker, publication dans AWS ECR, puis déploiement manuel sur une instance EC2.
+Projet pédagogique DevOps réalisé en équipe de deux. L'objectif est d'industrialiser la livraison d'une API Python : versionnement du code, intégration continue, construction d'une image Docker, publication dans Amazon ECR et déploiement automatisé sur une instance EC2 via AWS Systems Manager (SSM).
 
-Ce projet permet de comprendre concrètement comment une application passe du dépôt GitHub à un conteneur exécuté dans le cloud, ainsi que les mécanismes d'authentification et les contrôles réseau associés.
+Le projet met en pratique le parcours complet entre un commit GitHub et une application conteneurisée accessible sur une instance cloud.
 
-## 1. Présentation du projet
+## 1. Présentation de l'application
 
-L'application est une API REST de gestion des congés développée avec **Python**, **FastAPI** et **Uvicorn**. Le travail réalisé porte principalement sur son industrialisation et son exploitation, et non sur l'ajout de fonctionnalités métier.
-
-Fonctionnalités exposées par l'API :
+L'application est une API REST de gestion des congés développée avec **Python**, **FastAPI** et **Uvicorn**.
 
 | Méthode | Endpoint | Rôle |
 | --- | --- | --- |
@@ -18,179 +16,148 @@ Fonctionnalités exposées par l'API :
 | PATCH | `/conges/{demande_id}/decision` | Approuver ou refuser une demande |
 | GET | `/employes/{employe_id}/solde` | Consulter le solde d'un employé |
 
-La documentation interactive est fournie par FastAPI sur `/docs`.
+La documentation interactive FastAPI est disponible sur `/docs`.
 
-> **Limite actuelle de l'application :** les données sont stockées en mémoire. Elles ne sont donc pas persistées après le redémarrage de l'application ou du conteneur.
+> **Limite actuelle :** les données sont stockées en mémoire. Elles ne sont pas persistées après le redémarrage de l'application ou du conteneur.
 
-## 2. Architecture et flux de livraison
-
-### Architecture mise en place
+## 2. Architecture cible mise en œuvre
 
 ```text
 Développeur
     |
     | git push / Pull Request
     v
-GitHub - dépôt source
+GitHub - gestion-conges-api
     |
     v
 GitHub Actions
     |
-    +--> Job CI
-    |      - checkout du code
-    |      - installation Python 3.12
-    |      - installation des dépendances
-    |      - vérification syntaxique Python
-    |      - construction de l'image Docker
+    +--> Job ci
+    |      - checkout
+    |      - installation Python 3.12 et dépendances
+    |      - vérification syntaxique de app.py
+    |      - build Docker de validation
     |
     +--> Job publish-ecr (push sur main uniquement)
+    |      - authentification AWS par OIDC
+    |      - connexion à Amazon ECR
+    |      - build et push de l'image taguée avec le SHA Git
+    |                    |
+    |                    v
+    |              Amazon ECR
+    |
+    +--> Job deploy (après publish-ecr, push sur main uniquement)
            - authentification AWS par OIDC
-           - connexion à Amazon ECR
-           - build et push de l'image
-                    |
-                    v
-             Amazon ECR
-             Image taguée avec le SHA Git
-                    |
-                    | récupération manuelle de l'image
-                    v
-             Instance Amazon EC2
-                    |
-                    +--> Docker
-                    +--> Conteneur FastAPI
-                    +--> Port 8000
+           - recherche de l'instance EC2 par son tag Name
+           - envoi de commandes à l'instance avec SSM SendCommand
+                            |
+                            v
+                      Instance EC2
+                      - rôle IAM ec_ecr_role
+                      - authentification à ECR
+                      - docker pull de l'image
+                      - arrêt/suppression de l'ancien conteneur
+                      - démarrage du nouveau conteneur
+                      - test HTTP local sur /health
 ```
 
-**Important :** la validation CI et la publication dans ECR sont automatisées par GitHub Actions. En revanche, le déploiement sur EC2 est actuellement réalisé manuellement avec AWS CLI et Docker. Le déploiement automatique sur EC2 constitue une évolution possible, mais ne fait pas partie de ce qui est déjà mis en place.
+Le déploiement est déclenché automatiquement par un push sur `main`, après la réussite des jobs précédents. Le job `deploy` envoie les commandes à EC2 avec SSM. Le contrôle manuel réalisé sur l'instance a confirmé que le conteneur était actif et que `/health` renvoyait `{"status":"ok","service":"gestion-conges-api"}`.
 
-## 3. Intégration continue et publication ECR
+**Point d'amélioration :** le workflow actuel envoie la commande SSM, mais ne contient pas encore d'étape de polling de `get-command-invocation` pour attendre et vérifier explicitement le statut final de l'exécution SSM dans GitHub Actions.
 
-Le workflow est défini dans :
+## 3. Workflow GitHub Actions
 
-`/.github/workflows/ci-cd.yml`
+Fichier : `.github/workflows/ci-cd.yml`
 
 ### Déclencheurs
 
-- À chaque `push` sur une branche : exécution du job `ci`.
-- Lors d'une Pull Request vers `main` : exécution du job `ci`.
-- Lors d'un `push` sur `main), après réussite de `ci) : exécution du job `publish-ecr`.
+- `push` sur n'importe quelle branche : exécution du job `ci`.
+- Pull Request vers `main` : exécution du job `ci`.
+- `push` sur `main) : exécution de `ci), puis `publish-ecr), puis `deploy`.
 
-### Job CI
+### Job `ci`
 
-Le job `ci` effectue les contrôles suivants :
+1. Récupère le code avec `actions/checkout`.
+2. Installe Python 3.12.
+3. Installe les dépendances depuis `requirements.txt`.
+4. Vérifie la syntaxe de `app.py` avec `python -m py_compile app.py`.
+5. Construit une image Docker de validation.
 
-1. Récupération du dépôt avec `actions/checkout`.
-2. Installation de Python 3.12.
-3. Installation des dépendances depuis `requirements.txt`.
-4. Vérification de la syntaxe de `app.py` avec `python -m py_compile app.py`.
-5. Construction de l'image Docker avec `docker build`.
+### Job `publish-ecr`
 
-### Job de publication
+Ce job dépend de `ci` et ne s'exécute que lors d'un push sur `main`.
 
-Le job `publish-ecr` dépend de la réussite du job CI et ne s'exécute que pour un push sur `main`.
+- Configure les identifiants AWS temporaires via OIDC.
+- Se connecte à ECR avec `aws-actions/amazon-ecr-login@v2`.
+- Construit l'image et la pousse dans le dépôt `gestion-conges-api).
+- Utilise le SHA du commit comme tag d'image : `${{ github.sha }}`.
 
-L'image publiée est identifiée par le SHA du commit :
+Le SHA permet de retrouver précisément le commit à l'origine d'une image.
 
-```yaml
-IMAGE_TAG: ${{ github.sha }}
-```
+### Job `deploy`
 
-Cela permet de relier une image Docker à la version précise du code qui l'a produite, et d'éviter de dépendre uniquement d'un tag mutable comme `latest`.
+Ce job dépend de `publish-ecr` et s'exécute uniquement sur un push vers `main`.
 
-## 4. Sécurité et authentification AWS
+1. S'authentifie auprès d'AWS via le rôle GitHub Actions.
+2. Recherche une instance EC2 en état `running` portant le tag `Name=gestion-conges-api-ec2`.
+3. Construit le JSON des commandes avec `jq`.
+4. Appelle `aws ssm send-command` avec le document `AWS-RunShellScript`.
+5. Sur EC2, les commandes :
+   - s'authentifient à ECR avec le rôle de l'instance ;
+   - téléchargent l'image correspondant au SHA du commit ;
+   - arrêtent et suppriment l'ancien conteneur si présent ;
+   - démarrent le nouveau conteneur avec le port hôte 8000 relié au port conteneur 8000 ;
+   - testent `http://localhost:8000/health` jusqu'à 12 fois, avec une pause de 5 secondes entre les tentatives.
 
-Deux mécanismes IAM distincts sont utilisés : l'un pour GitHub Actions, l'autre pour l'instance EC2.
+## 4. Authentification et autorisations AWS
 
-### GitHub Actions vers AWS : OIDC
+Deux rôles IAM distincts sont utilisés. Ils ne doivent pas être confondus.
 
-GitHub Actions assume le rôle IAM `GitHubActionsGestionCongesECRRole` grâce à **OpenID Connect (OIDC)**.
+### 4.1 GitHub Actions : `GitHubActionsGestionCongesECRRole`
 
-Principes travaillés :
+GitHub Actions assume ce rôle via **OpenID Connect (OIDC)**.
 
-- GitHub Actions obtient un jeton OIDC.
-- AWS STS valide ce jeton et autorise l'assumption du rôle IAM si les conditions de confiance sont satisfaites.
-- Le workflow reçoit des identifiants AWS temporaires.
-- Les permissions du rôle déterminent les opérations AWS autorisées, notamment la publication dans ECR.
+Fonctionnement :
 
-Cette approche évite de stocker des clés d'accès AWS permanentes dans les secrets GitHub.
+1. GitHub Actions demande un jeton OIDC.
+2. AWS vérifie le fournisseur OIDC et les conditions de confiance du rôle.
+3. AWS STS fournit des identifiants temporaires.
+4. Le workflow utilise ces identifiants selon les permissions attachées au rôle.
 
-Le workflow utilise notamment les variables de dépôt `AWS_ROLE_ARN` et `AWS_REGION`.
+Cela évite de stocker des clés d'accès AWS permanentes dans les secrets GitHub.
 
-### Instance EC2 vers AWS : rôle IAM
+Autorisations nécessaires pour les opérations réalisées par le workflow :
 
-L'instance EC2 utilise le rôle IAM `ec_ecr_role`, associé à un profil d'instance.
+- opérations ECR nécessaires à la publication de l'image ;
+- `ec2:DescribeInstances` pour rechercher l'instance ;
+- `ssm:SendCommand` sur l'instance cible et le document `AWS-RunShellScript` ;
+- `ssm:GetCommandInvocation` si l'étape de vérification du statut SSM est ajoutée.
+
+Les autorisations doivent être limitées aux ressources nécessaires lorsque le service AWS le permet. Certaines actions de description, comme `ec2:DescribeInstances`, nécessitent `Resource: "*"`.
+
+Variables GitHub Actions utilisées :
+
+| Variable | Rôle |
+| --- | --- |
+| `AWS_ROLE_ARN` | ARN du rôle assumé par GitHub Actions |
+| `AWS_REGION` | Région AWS, ici `eu-west-3` |
+
+### 4.2 EC2 : `ec_ecr_role`
+
+L'instance EC2 utilise son propre rôle IAM via son instance profile.
 
 Politiques attachées :
 
-- `AmazonEC2ContainerRegistryReadOnly` : autorise la lecture et le téléchargement des images ECR.
-- `AmazonSSMManagedInstanceCore` : permet la gestion de l'instance avec AWS Systems Manager.
+- `AmazonEC2ContainerRegistryReadOnly` : lecture et téléchargement des images ECR ;
+- `AmazonSSMManagedInstanceCore` : communication avec Systems Manager.
 
-Les identifiants temporaires du rôle sont fournis à l'instance par le mécanisme de rôle EC2. Aucune clé AWS permanente n'est configurée dans le serveur.
-
-La commande suivante a permis de vérifier l'identité AWS utilisée depuis EC2 :
+Depuis EC2, la commande suivante permet de vérifier l'identité utilisée :
 
 ```bash
 aws sts get-caller-identity
 ```
 
-## 5. Infrastructure AWS utilisée
-
-| Élément | Configuration |
-| --- | --- |
-| Région AWS | `eu-west-3` (Paris) |
-| Registre | Amazon Elastic Container Registry (ECR) |
-| Dépôt ECR | `gestion-conges-api` |
-| Instance | Amazon EC2 `t3.small` |
-| Système | Amazon Linux 2023 |
-| Accès d'administration | AWS Systems Manager – Session Manager |
-| Rôle IAM EC2 | `ec_ecr_role` |
-| Port applicatif | TCP 8000 |
-
-L'instance est administrée avec Session Manager, sans dépendre d'une connexion SSH entrante pour les opérations réalisées dans ce projet.
-
-### Security Group
-
-Une règle entrante TCP sur le port 8000 est nécessaire pour accéder à l'API depuis l'extérieur de l'instance.
-
-Pour un test temporaire, une source `0.0.0.0/0` autorise toutes les adresses IPv4 à tenter une connexion. Ce réglage est trop ouvert pour un usage durable : il est préférable de limiter la source à l'adresse IP publique autorisée, au format `/32`, ou de placer l'application derrière une architecture réseau adaptée.
-
-## 6. Conteneurisation avec Docker
-
-Le `Dockerfile` utilise l'image de base `python:3.12-slim), installe les dépendances, copie `app.py` et démarre Uvicorn.
-
-La configuration réseau du serveur est importante :
-
-```dockerfile
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
-```
-
-L'écoute sur `0.0.0.0` permet au service d'être joignable depuis l'interface réseau du conteneur. Le port 8000 est exposé par Docker.
-
-## 7. Procédure de déploiement manuel sur EC2
-
-Les étapes ci-dessous décrivent le déploiement effectivement réalisé.
-
-### 7.1 Installer et démarrer Docker
-
-Sur Amazon Linux 2023 :
-
-```bash
-sudo dnf update -y
-sudo dnf install docker -y
-sudo systemctl start docker
-sudo systemctl enable docker
-```
-
-Vérifier l'installation :
-
-```bash
-sudo docker run hello-world
-sudo docker version
-```
-
-### 7.2 S'authentifier auprès d'ECR
-
-Depuis la session EC2 :
+L'authentification ECR depuis EC2 utilise les identifiants temporaires de ce rôle :
 
 ```bash
 aws ecr get-login-password --region eu-west-3 | \
@@ -198,157 +165,149 @@ aws ecr get-login-password --region eu-west-3 | \
   865859654274.dkr.ecr.eu-west-3.amazonaws.com
 ```
 
-AWS CLI récupère un jeton d'authentification ECR en utilisant les permissions du rôle IAM de l'instance. Docker utilise ensuite ce jeton pour se connecter au registre.
+Le runner GitHub et EC2 utilisent donc deux identités différentes : le premier publie l'image et pilote le déploiement ; la seconde télécharge l'image et exécute le conteneur.
 
-### 7.3 Identifier et télécharger l'image
+## 5. Infrastructure AWS
 
-Lister les tags disponibles :
+| Élément | Configuration |
+| --- | --- |
+| Région | `eu-west-3` (Paris) |
+| Service de registre | Amazon ECR |
+| Dépôt ECR | `gestion-conges-api` |
+| Instance | Amazon EC2 `t3.small` |
+| Système | Amazon Linux 2023 |
+| Administration | AWS Systems Manager – Session Manager |
+| Rôle IAM EC2 | `ec_ecr_role` |
+| Port applicatif | TCP 8000 |
 
-```bash
-aws ecr list-images \
-  --repository-name gestion-conges-api \
-  --region eu-west-3 \
-  --query 'imageIds[*].{Tag:imageTag,Digest:imageDigest}' \
-  --output table
+L'instance est administrée avec Session Manager, sans nécessiter de port SSH entrant pour les opérations du projet.
+
+### Security Group et accès réseau
+
+Une règle entrante TCP sur le port 8000 permet l'accès HTTP à l'application depuis l'extérieur de l'instance.
+
+Une règle `0.0.0.0/0` autorise toutes les adresses IPv4 : elle a été utilisée pour le test, mais ne doit pas être conservée sans raison. Pour un accès de test privé, limiter la source à l'adresse IP publique autorisée au format `/32`. Pour une exposition publique durable, prévoir une architecture adaptée (par exemple un reverse proxy, TLS et des contrôles d'accès).
+
+L'IP privée `172.31.12.202` n'est pas directement joignable depuis Internet. Depuis un navigateur externe, utiliser l'adresse IPv4 publique de l'instance :
+
+```text
+http://<IP_PUBLIQUE_EC2>:8000/health
+http://<IP_PUBLIQUE_EC2>:8000/docs
 ```
 
-Télécharger l'image en utilisant le tag SHA du commit publié :
+## 6. Docker et application
 
-```bash
-sudo docker pull 865859654274.dkr.ecr.eu-west-3.amazonaws.com/gestion-conges-api:<GIT_SHA>
+Le Dockerfile utilise Python 3.12 slim, installe les dépendances, copie le code et démarre Uvicorn.
+
+L'application doit écouter sur toutes les interfaces du conteneur :
+
+```dockerfile
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 ```
 
-Remplacer `<GIT_SHA>` par le tag réellement présent dans ECR.
-
-### 7.4 Ajouter un tag local plus simple
-
-```bash
-sudo docker tag \
-  865859654274.dkr.ecr.eu-west-3.amazonaws.com/gestion-conges-api:<GIT_SHA> \
-  gestion-conges-api:latest
-```
-
-La commande `docker tag` ajoute un nom local à la même image. Elle ne reconstruit pas l'image et ne modifie pas son contenu.
-
-### 7.5 Démarrer le conteneur
-
-```bash
-sudo docker run -d \
-  --name gestion-conges-api \
-  -p 8000:8000 \
-  gestion-conges-api:latest
-``
-
-La publication `-p 8000:8000` relie le port 8000 de l'hôte au port 8000 du conteneur.
-
-### 7.6 Vérifier le fonctionnement
+Commandes utiles sur EC2 :
 
 ```bash
 sudo docker ps
+sudo docker images
 sudo docker logs gestion-conges-api
-curl http://localhost:8000/docs
-``
+sudo docker inspect gestion-conges-api
+curl http://127.0.0.1:8000/health
+```
 
-- `docker ps` permet de vérifier que le conteneur est actif.
-- `docker logs` permet de consulter les journaux Uvicorn.
-- `curl` permet de tester l'accès HTTP depuis l'instance.
+Le compte de session utilisé sur Amazon Linux peut nécessiter `sudo` pour communiquer avec le socket Docker. Le workflow SSM exécute les commandes du document `AWS-RunShellScript` avec les privilèges système de l'agent.
 
-Depuis un navigateur externe, l'URL de documentation suit ce format :
+## 7. Dépannage rencontré pendant le projet
 
-`http://<IP_PUBLIQUE_EC2>:8000/docs`
+| Symptôme | Cause identifiée | Correction / apprentissage |
+| --- | --- | --- |
+| ECR indique que le dépôt n'existe pas | Le dépôt `gestion-conges-api` n'avait pas encore été créé dans le compte/région ciblés | Créer le dépôt dans ECR, dans `eu-west-3`, puis relancer le push |
+| `ec2:DescribeInstances` refusé | Le rôle qui exécutait la commande ne possédait pas cette autorisation | Ajouter l'autorisation au rôle qui effectue réellement l'appel ; distinguer le rôle GitHub du rôle EC2 |
+| Erreur `jq: syntax error` | Une apostrophe dans la commande Health Check fermait prématurément le filtre jq | Passer la commande séparément avec `--arg health "$HEALTH_CHECK"` et insérer `$health` dans le tableau |
+| `ssm:SendCommand` refusé | Le rôle GitHub Actions ne pouvait pas envoyer de commande à l'instance et au document SSM | Ajouter une politique IAM ciblant l'instance EC2 et `AWS-RunShellScript` |
+| `docker ps` renvoie permission denied sur EC2 | L'utilisateur de session n'a pas accès au socket Docker | Utiliser `sudo docker ps` ou gérer soigneusement l'appartenance au groupe Docker |
+| API inaccessible avec l'IP privée | L'adresse `172.31.12.202` est une adresse privée du VPC | Utiliser l'IP publique depuis Internet et vérifier le Security Group |
+| API locale répond, mais navigateur inaccessible | Le test local ne valide pas à lui seul le chemin réseau externe | Vérifier IP publique, Security Group, routage et port publié |
 
-L'accès externe dépend également du Security Group et de la configuration réseau de l'instance.
+## 8. Procédure de vérification après déploiement
 
-## 8. Compétences et notions travaillées
+Sur EC2, ouvrir une session avec Session Manager puis exécuter :
 
-### Git, GitHub et gestion du code
-- Utilisation de Git et GitHub pour versionner le code.
-- Compréhension des opérations `push) et Pull Request.
-- Différence entre branche locale et branche distante.
-- Lecture des exécutions GitHub Actions et des logs d'un workflow.
-- Utilisation du SHA d'un commit pour identifier une version livrée.
+```bash
+sudo docker ps
+sudo docker logs --tail 100 gestion-conges-api
+curl -i http://127.0.0.1:8000/health
+```
 
-### CI/CD avec GitHub Actions
-- Structure d'un workflow YAML.
-- Déclencheurs `push` et `pull_request`.
-- Organisation en jobs et steps.
-- Dépendance entre jobs avec `needs`.
-- Conditions d'exécution avec `if`.
-- Variables de workflow et variables de dépôt.
-- Contrôles de code et build Docker automatisé.
-- Publication conditionnelle de l'image après validation.
+Résultat attendu pour le Health Check :
+
+```json
+{
+  "status": "ok",
+  "service": "gestion-conges-api"
+}
+```
+
+Depuis un navigateur externe, tester :
+
+- `http://<IP_PUBLIQUE_EC2>:8000/health`
+- `http://<IP_PUBLIQUE_EC2>:8000/docs`
+
+Le test externe nécessite une IP publique, un routage Internet valide et une règle Security Group autorisant le port TCP 8000 depuis la source prévue.
+
+## 9. Compétences acquises
+
+### Git et GitHub
+- Branches locales et distantes, commits, push et Pull Requests.
+- Gestion d'un rejet `non-fast-forward` et intégration des changements distants sans forcer le push.
+- Déclencheurs GitHub Actions et lecture des logs.
+- Utilisation du SHA Git comme tag d'image.
+
+### GitHub Actions et CI/CD
+- Structure YAML : workflow, jobs, steps, `needs`, `if`, `env` et outputs.
+- Différence entre validation CI, publication d'artefact et déploiement.
+- Transmission de données entre jobs.
+- Construction et publication d'une image Docker.
 
 ### Docker
 - Différence entre image et conteneur.
-- Lecture et compréhension d'un Dockerfile.
-- Construction d'une image avec `docker build`.
-- Téléchargement d'une image avec `docker pull`.
-- Gestion des tags avec `docker tag).
-- Démarrage d'un conteneur avec `docker run).
-- Publication des ports hôte/conteneur.
-- Diagnostic avec `docker ps), `docker images) et `docker logs).
+- Build, tag, pull, run, stop, rm, logs et ps.
+- Publication de port avec `-p 8000:8000`.
+- Diagnostic des permissions sur le socket Docker.
 
-### AWS – IAM et sécurité
-- Rôles IAM et politiques IAM.
-- Différence entre identité, action autorisée et ressource ciblée.
-- Principe du moindre privilège.
-- Rôle IAM associé à une instance EC2.
-- Identifiants temporaires fournis à une instance.
-- Authentification OIDC entre GitHub Actions et AWS.
-- Rôle d'AWS STS dans l'obtention d'identifiants temporaires.
-- Différence entre les droits de publication ECR depuis GitHub et les droits de lecture ECR depuis EC2.
+### AWS
+- IAM : rôles, politiques, actions, ressources et moindre privilège.
+- OIDC et AWS STS pour les identifiants temporaires de GitHub Actions.
+- ECR comme registre d'images.
+- EC2 comme hôte du conteneur.
+- Instance profile et rôle IAM EC2.
+- Systems Manager, Session Manager et Run Command.
+- Security Groups, IP privées/publiques et accès réseau.
 
-### AWS – Services et infrastructure
-- Amazon ECR comme registre d'images Docker.
-- Amazon EC2 comme machine virtuelle hébergeant le conteneur.
-- Amazon Linux 2023 et installation de Docker.
-- AWS Systems Manager / Session Manager pour administrer l'instance.
-- Security Groups, règles entrantes et ports réseau.
-- Différence entre accès local sur EC2 et accès depuis Internet.
+### Diagnostic
+- Lecture des erreurs AWS AccessDenied.
+- Différenciation de l'identité réellement utilisée pour un appel AWS.
+- Construction de JSON avec jq et transmission de paramètres à SSM.
+- Vérification d'un service par logs et endpoint HTTP de santé.
 
-### Exploitation et diagnostic
-- Vérification de l'identité AWS avec STS.
-- Authentification Docker auprès d'ECR.
-- Analyse des erreurs de téléchargement d'image, notamment `manifest unknown` en cas de tag inexistant.
-- Vérification de l'état du conteneur et lecture des logs.
-- Compréhension de l'écoute Uvicorn sur `0.0.0.0).
-- Diagnostic des problèmes d'accès réseau entre conteneur, instance EC2 et client externe.
+## 10. Améliorations à planifier
 
-## 9. État d'avancement
+1. Ajouter au workflow une étape qui attend le résultat de SSM avec `aws ssm get-command-invocation` et fait échouer le job si l'exécution distante échoue.
+2. Ajouter des tests unitaires et fonctionnels de l'API dans le job CI.
+3. Restreindre le Security Group et envisager HTTPS/reverse proxy pour un accès durable.
+4. Ajouter un stockage persistant pour les données métier.
+5. Mettre en place une stratégie de rollback vers la précédente image ECR.
+6. Étudier l'Infrastructure as Code avec Terraform.
+7. Ajouter des contrôles de sécurité de l'image et des dépendances.
 
-| Élément | État |
-| --- | --- |
-| API FastAPI et Dockerfile | Réalisé |
-| Workflow CI GitHub Actions | Réalisé |
-| Build Docker dans le workflow | Réalisé |
-| Authentification GitHub Actions vers AWS par OIDC | Configurée et utilisée par le workflow |
-| Publication de l'image dans ECR | Réalisée |
-| Instance EC2 Amazon Linux 2023 | Créée |
-| Rôle IAM EC2 et accès Session Manager | Configurés |
-| Installation de Docker sur EC2 | Réalisée |
-| Authentification EC2 vers ECR | Réalisée |
-| Pull de l'image ECR sur EC2 | Réalisé |
-| Lancement du conteneur FastAPI | Réalisé |
-| Vérification des logs Uvicorn | Réalisée |
-| Test HTTP local et accès Swagger depuis Internet | À confirmer / finaliser |
-| Déploiement automatique sur EC2 | Non réalisé – évolution possible |
+## 11. Jira et ressources
 
-## 10. Pistes d'amélioration
-
-- Finaliser et documenter le test HTTP local et l'accès externe à `/docs`.
-- Restreindre la règle entrante du Security Group.
-- Mettre en place une stratégie de remplacement du conteneur lors d'une nouvelle version.
-- Ajouter un stockage persistant pour les données métier.
-- Ajouter des tests automatisés fonctionnels à la CI.
-- Étudier ultérieurement l'automatisation du déploiement sur EC2 ou l'infrastructure as code avec Terraform.
-
-## 11. Organisation du projet
-
-Le suivi des tâches est réalisé dans Jira, dans le projet **SIRH – Gestion des Congés**.
+Le suivi des tâches est organisé dans Jira, projet **SIRH – Gestion des Congés**.
 
 - Dépôt GitHub : https://github.com/kiyanhamz-bli/gestion-conges-api
 - Tableau Jira : https://gophishgophish00.atlassian.net/jira/software/projects/SIRH/boards/2
+- Guide de découpage Jira : [docs/JIRA-PLAN.md](docs/JIRA-PLAN.md)
 
 ---
 
-Projet pédagogique d'apprentissage DevOps – SIRH Gestion des Congés.
+Projet pédagogique DevOps – SIRH Gestion des Congés.
