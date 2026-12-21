@@ -105,44 +105,47 @@ jobs:
             exit 1
           fi
 
+      
       # 3. Construire et envoyer les commandes à EC2 via SSM
       - name: Déployer sur EC2 avec SSM
         run: |
-            IMAGE_URI="$REGISTRY/gestion-conges-api:$IMAGE_TAG"
+          IMAGE_URI="$REGISTRY/gestion-conges-api:$IMAGE_TAG"
 
-            HEALTH_CHECK='for i in $(seq 1 12); do if curl -fsS http://localhost:8000/health; then exit 0; fi; sleep 5; done; echo Health_check_failed; docker logs gestion-conges-api; exit 1'
+          HEALTH_CHECK='for i in $(seq 1 12); do if curl -fsS http://localhost:8000/health; then exit 0; fi; sleep 5; done; echo Health_check_failed; docker logs gestion-conges-api; exit 1'
 
-            PARAMETERS=$(jq -n \
-              --arg region "$AWS_REGION" \
-              --arg registry "$REGISTRY" \
-              --arg image "$IMAGE_URI" \
-              --arg health "$HEALTH_CHECK" \
-              '{
-                commands: [
-                  "set -e",
-                  "aws ecr get-login-password --region " + $region + " | docker login --username AWS --password-stdin " + $registry,
-                  "docker pull " + $image,
-                  "docker stop gestion-conges-api || true",
-                  "docker rm gestion-conges-api || true",
-                  "docker run -d --name gestion-conges-api -p 8000:8000 " + $image,
-                  $health
-                ]
-              }')
+          PARAMETERS=$(jq -n \
+            --arg region "$AWS_REGION" \
+            --arg registry "$REGISTRY" \
+            --arg image "$IMAGE_URI" \
+            --arg health "$HEALTH_CHECK" \
+            '{
+              commands: [
+                "set -e",
+                "aws ecr get-login-password --region " + $region + " | docker login --username AWS --password-stdin " + $registry,
+                "docker pull " + $image,
+                "docker stop gestion-conges-api || true",
+                "docker rm gestion-conges-api || true",
+                "docker run -d --name gestion-conges-api -p 8000:8000 " + $image,
+                $health
+              ]
+            }')
 
-            COMMAND_ID=$(aws ssm send-command \
-              --instance-ids "$INSTANCE_ID" \
-              --document-name "AWS-RunShellScript" \
-              --comment "Déploiement de gestion-conges-api" \
-              --parameters "$PARAMETERS" \
-              --timeout-seconds 300 \
-              --query "Command.CommandId" \
-              --output text)
+          echo "Paramètres SSM construits."
 
-            echo "Commande SSM envoyée : $COMMAND_ID"
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Déploiement de gestion-conges-api" \
+            --parameters "$PARAMETERS" \
+            --timeout-seconds 300 \
+            --query "Command.CommandId" \
+            --output text)
 
-            if [[ -z "$COMMAND_ID" || "$COMMAND_ID" == "None" ]]; then
-              echo "Erreur : aucun Command ID reçu."
-              exit 1
-            fi
+          echo "Commande SSM envoyée : $COMMAND_ID"
 
-            echo "COMMAND_ID=$COMMAND_ID" >> "$GITHUB_ENV"
+          if [[ -z "$COMMAND_ID" || "$COMMAND_ID" == "None" ]]; then
+            echo "Erreur : aucun Command ID reçu."
+            exit 1
+          fi
+
+          echo "COMMAND_ID=$COMMAND_ID" >> "$GITHUB_ENV"
