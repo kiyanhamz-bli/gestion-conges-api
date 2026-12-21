@@ -73,7 +73,7 @@ Fichier : `.github/workflows/ci-cd.yml`
 
 - `push` sur n'importe quelle branche : exécution du job `ci`.
 - Pull Request vers `main` : exécution du job `ci`.
-- `push` sur `main) : exécution de `ci), puis `publish-ecr), puis `deploy`.
+- `push` sur `main` : exécution de `ci`, puis `publish-ecr`, puis `deploy`.
 
 ### Job `ci`
 
@@ -89,7 +89,7 @@ Ce job dépend de `ci` et ne s'exécute que lors d'un push sur `main`.
 
 - Configure les identifiants AWS temporaires via OIDC.
 - Se connecte à ECR avec `aws-actions/amazon-ecr-login@v2`.
-- Construit l'image et la pousse dans le dépôt `gestion-conges-api).
+- Construit l'image et la pousse dans le dépôt `gestion-conges-api`.
 - Utilise le SHA du commit comme tag d'image : `${{ github.sha }}`.
 
 Le SHA permet de retrouver précisément le commit à l'origine d'une image.
